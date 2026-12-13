@@ -1,35 +1,37 @@
 # Antigravity-Codex-Collab
 
-无需 MCP、无需重框架——只靠 **1 个轻量加固脚本（`codex-run`）+ 1 份按需灵活 Skill（`codex-collab`）**，让 **Antigravity** 与本地 **Codex CLI** 在项目任意阶段自由协作：方案辩论、只读参谋、独立代码审查、会话分叉排障，或委托写代码与独立验收。
+**English** | [简体中文](./README.zh-CN.md)
 
-## 一行命令安装
+No MCP servers, no heavy multi-agent frameworks — just **1 hardened wrapper script (`codex-run`) + 1 on-demand flexible skill (`codex-collab`)** so **Antigravity** and your local **Codex CLI** can collaborate at any stage of a project: design debates, read-only second opinions, independent code reviews, forked debugging, or delegated implementation with independent diff verification.
+
+## One-Line Install
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/xunziqia/antigravity-codex-collab/main/install.sh | bash
 ```
 
-安装脚本会自动完成以下操作并进行本机环境自检：
-- 安装执行封装脚本到 `~/.local/bin/codex-run`（`chmod 755`）
-- 安装全局 Skill 到 `~/.gemini/config/skills/codex-collab/SKILL.md`（Antigravity 自动发现，无需额外注册）
+The installer automatically places both files in their standard locations and runs an environment check:
+- Wrapper script: `~/.local/bin/codex-run` (`chmod 755`)
+- Global Antigravity skill: `~/.gemini/config/skills/codex-collab/SKILL.md` (auto-discovered, no extra registration needed)
 
-> **更新**：直接重新运行上面的安装命令即可覆盖更新。
+> **Update**: Re-run the same install command above to atomically update in place.
 >
-> **指定版本/分支安装**：
+> **Install a specific branch, tag, or commit**:
 > ```bash
 > curl -fsSL https://raw.githubusercontent.com/xunziqia/antigravity-codex-collab/main/install.sh | bash -s -- --ref main
 > ```
 
-### 其他安装方式
+### Other Installation Methods
 
-- **克隆后本地安装**：
+- **Clone and install locally**:
   ```bash
   git clone https://github.com/xunziqia/antigravity-codex-collab.git
   cd antigravity-codex-collab
   ./install.sh
   ```
-- **直接让 Antigravity 帮你装**：把本仓库地址贴给 Antigravity，说「按 README 帮我安装并验证环境」。
+- **Ask Antigravity to install it**: Paste this repository URL into Antigravity and say *"Follow the README to install this and verify my environment."*
 
-验证安装：
+Verify installation:
 
 ```bash
 ~/.local/bin/codex-run --help
@@ -37,110 +39,111 @@ curl -fsSL https://raw.githubusercontent.com/xunziqia/antigravity-codex-collab/m
 
 ---
 
-## 使用前提
+## Prerequisites
 
-- 已安装 **Antigravity**；
-- 已安装并登录本地 **Codex CLI**（支持 `codex exec` / `resume` / `fork` / `review`）；
-- 若需要委托 Codex 修改文件，本机 `~/.codex/config.toml` 需允许非交互写入，例如：
+- **Antigravity** installed;
+- Local **Codex CLI** installed and logged in (supporting `codex exec`, `resume`, `fork`, and `review`);
+- If you want to delegate file edits to Codex, configure non-interactive writes in `~/.codex/config.toml`, for example:
   ```toml
   sandbox_mode = "workspace-write"
   ```
-  （纯只读参谋 `--read-only` 和 `--review` 无需开启写入权限）；
-- 系统环境：原生支持 **macOS / Linux**，Windows 用户请在 **WSL** 下使用。
+  (Read-only advisor `--read-only` and `--review` work without enabling write permissions.)
+- OS: **macOS / Linux** natively; Windows users should run under **WSL**.
 
 ---
 
-## 协作方式（按需唤醒，不写死剧本）
+## How Collaboration Works (On-Demand, No Rigid Script)
 
-`codex-collab` **不会在普通任务里擅自触发**，仅在你提到 Codex / GPT 协作、要求交叉审查/第二意见，或可信项目的 `GEMINI.md` 开启时激活。
+`codex-collab` **does not activate unprompted** on ordinary single-agent tasks. It activates only when you ask to collaborate with Codex/GPT, request a Codex review or second opinion, or work in a trusted project whose `GEMINI.md` opts in.
 
-唤醒后按以下优先级决定协作方式：
+Once activated, collaboration follows this priority order:
 
-1. **你的 Prompt 最高优先**：你一句话说清怎么配合（比如“先拉 Codex 只读辩论架构”“你写代码让它 review”“你规划它写”），直接照办。
-2. **可信项目的 `GEMINI.md` 次优先**：若项目已约定默认协作风格或默认模型/思考强度，且你当次未覆盖，直接沿用。
-3. **未指定分工 → 开工前问一次**：提供 4 套快捷预设 + 自定义（中途随时可一句话切换）：
-   - **动态结对**：不固定角色，由 Antigravity 视阶段决定只读咨询、方案对抗、分叉排障、互审或委托写代码；
-   - **规划-执行分离**：Antigravity 只读规划与验收 diff，Codex 负责写代码；
-   - **主写 + 互审**：Antigravity 直接写代码，Codex 负责 `--review` 与挑刺；
-   - **纯只读参谋**：Codex 全程只读不改文件，专职方案挑刺与排障第二意见；
-   - **自定义**：任意临时分工。
-4. **未指定模型与思考强度 → 首次调用 Codex 前先问一次**：默认推荐沿用 `~/.codex/config.toml`，同时支持按需指定 `-m <MODEL>` 与 `-e <EFFORT>`；确认一次后，同一任务后续轮次直接沿用。
+1. **Your prompt comes first**: If you already specified how to collaborate (e.g., *"debate this architecture read-only with Codex"*, *"you write, let Codex review"*, *"you plan, Codex implements"*), Antigravity follows it directly.
+2. **Trusted project default (`GEMINI.md`)**: If a trusted repo's `GEMINI.md` sets a default collaboration style or model/effort preference and you didn't override it, Antigravity uses it directly.
+3. **Unspecified split → ask once up front**: Offers 4 lightweight shortcut presets + custom (and you can switch anytime mid-task):
+   - **Dynamic Pairing**: No fixed roles — Antigravity decides when to consult Codex read-only, debate trade-offs, fork investigations, cross-review, or delegate edits;
+   - **Architect / Executor**: Antigravity stays read-only for planning and diff review; Codex implements changes;
+   - **Author / Reviewer**: Antigravity edits code directly; Codex acts as read-only reviewer (`--review`) and sounding board;
+   - **Read-Only Advisor**: Codex never modifies files; used solely for architecture critique, second opinions, and debugging hypotheses;
+   - **Custom**: Any ad-hoc split you specify.
+4. **Unspecified model & reasoning effort → ask once before the first Codex call**: Recommends inheriting `~/.codex/config.toml` by default while letting you pick `-m <MODEL>` and `-e <EFFORT>` if desired; confirmed settings are reused across follow-up turns in the same task.
 
-### 示例触发说法
+### Example Prompts
 
-- 「用 `codex-collab` 一起做这个功能」
-- 「使用纯只读参谋，让 Codex 给这个架构方案挑挑刺」
-- 「我刚改完这块代码，用 `codex-collab` 让 Codex 做个独立 review」
-- 「按规划-执行分离模式，用 `gpt-6.3-astra` + `high` 思考强度实现这个需求」
+- *"Let's use `codex-collab` to build this feature."*
+- *"Use Codex in read-only advisor mode to critique this architecture design."*
+- *"Run an independent Codex review on my uncommitted changes."*
+- *"Use Architect/Executor mode with `gpt-6.3-astra` at `high` reasoning effort for this refactor."*
 
-### 单项目默认开启（可选）
+### Per-Project Default Opt-In (Optional)
 
-在目标仓库根目录的 `GEMINI.md` 中添加一行即可：
+Add a single line to your repository's root `GEMINI.md`:
 
 ```markdown
-本项目默认启用 `codex-collab` 技能（偏好动态结对，默认沿用 `~/.codex/config.toml` 模型配置）。
+Enable the `codex-collab` skill by default in this repo (prefer Dynamic Pairing; inherit `~/.codex/config.toml` model and reasoning effort).
 ```
 
-> **注意**：不要把 Antigravity 专属的协作编排规则写进 `AGENTS.md`，因为 Codex CLI 也会自动读取 `AGENTS.md` 导致角色混乱。`AGENTS.md` 仅放共享的项目事实（技术栈、目录、测试命令）。
+> **Important**: Never put Antigravity-only orchestration instructions into `AGENTS.md` — Codex CLI reads `AGENTS.md` automatically, which causes role confusion. Keep `AGENTS.md` for shared project facts (stack, conventions, test commands), and put Antigravity collaboration preferences in `GEMINI.md`.
 
 ---
 
-## `codex-run` 核心能力
+## `codex-run` CLI Reference
 
-| 选项 | 说明 |
+| Option | Description |
 | :--- | :--- |
-| `--read-only`, `--ro` | 强制以 `-s read-only` 运行（覆盖全局可写配置，禁止 `--codex-arg` 提权绕过），且不覆盖主线 `last_session_id` |
-| `--review` | 执行只读代码审查（默认 `--uncommitted`；支持 `--codex-arg --base/--commit` 或自定义审查提示词），不覆盖 `last_session_id` |
-| `--resume` | 续跑当前项目最近一次成功的可写主线会话 |
-| `--session`, `-s <UUID>` | 显式续跑或配合 `--fork` 分叉指定会话（强制 UUID 校验，防止静默退化为新会话），不修改 `last_session_id` |
-| `--fork` | 从已有项目上下文分叉新会话（支持叠加 `--read-only`） |
-| `-m`, `--model <MODEL>` | 临时覆盖模型（不传则继承 `~/.codex/config.toml`） |
-| `-e`, `--effort <LEVEL>` | 临时覆盖思考强度：`none\|minimal\|low\|medium\|high\|xhigh\|max` |
-| `-i`, `--image <FILE>` | 附带图片/截图（可重复；不适用于 `--review`） |
-| `-q`, `--quiet` | 静默流式日志，仅输出最终回复与 `CODEX_RUN_SUMMARY`（完整日志仍落盘） |
-| `--codex-arg <ARG>` | 透传额外原生参数给 `codex`（可重复使用） |
+| `--read-only`, `--ro` | Enforce `-s read-only` (overrides global writable config, blocks privilege-escalating `--codex-arg`), and never overwrites default `last_session_id` |
+| `--review` | Run read-only code review (defaults to `--uncommitted`; supports `--codex-arg --base/--commit` or custom instructions), without modifying `last_session_id` |
+| `--resume` | Resume the most recent successful writable main session (`last_session_id`) for this project |
+| `--session`, `-s <UUID>` | Resume (or combine with `--fork` to branch) a specific session UUID; validates UUID format and never modifies `last_session_id` |
+| `--fork` | Fork a new session from shared codebase context (supports `--read-only`) |
+| `-m`, `--model <MODEL>` | Override model for this run (defaults to `~/.codex/config.toml`) |
+| `-e`, `--effort <LEVEL>` | Override reasoning effort: `none\|minimal\|low\|medium\|high\|xhigh\|max` |
+| `-i`, `--image <FILE>` | Attach image(s)/screenshots (repeatable; not supported with `--review`) |
+| `-q`, `--quiet` | Suppress streaming stdout; print only the final message and `CODEX_RUN_SUMMARY` while keeping the full log on disk |
+| `--codex-arg <ARG>` | Pass additional raw arguments to `codex` (repeatable) |
 
-### 内置工程与安全特性
+### Engineering & Safety Guarantees
 
-- **只读沙箱闭环**：`--read-only` / `--review` 下自动拦截 `--yolo`、`--dangerously-bypass-*`、`-s`/`-a`、`--trust`、`--worktree` 及修改 `sandbox`/`approval` 的 `-c` 参数。
-- **主线会话防串线**：`last_session_id` 采用原子写入，仅在可写主线新任务成功完成后更新；只读咨询、review、fork、显式 `--session` 及失败任务均不会覆盖或清除它。
-- **超时中断干净回收**：无论是否开启 `-q`，收到 `SIGINT`/`SIGTERM` 都会立即中断并递归终止整个子进程树（`TERM` 后限时兜底 `KILL`），避免旧进程滞留继续写文件。
-- **隐私与状态隔离**：状态与日志以 `umask 077` 保存在 `${XDG_STATE_HOME:-~/.local/state}/codex-run/<proj_hash>/`，不污染项目工作区；Summary 分别报告 `CODEX_EXIT_CODE` 与 `LOG_EXIT_CODE`。
-- **兼容 macOS Bash 3.2 与 Linux**。
+- **Strict read-only enforcement**: Under `--read-only` / `--review`, blocks `--yolo`, `--dangerously-bypass-*`, `-s`/`-a`, `--trust`, `--worktree`, and `sandbox`/`approval` `-c` overrides.
+- **Session isolation**: `last_session_id` is updated atomically only after a successful non-read-only `exec`; read-only consultations, reviews, forks, explicit `--session`, and failed runs never clobber it.
+- **Clean signal & process-tree cleanup**: Both quiet and streaming modes trap `SIGINT`/`SIGTERM` immediately and recursively terminate the child process tree (`TERM`, then `KILL` fallback), preventing stale writers after timeouts.
+- **Private state isolation**: State and logs are stored with `umask 077` under `${XDG_STATE_HOME:-~/.local/state}/codex-run/<proj_hash>/` without polluting your workspace; `CODEX_RUN_SUMMARY` separates `CODEX_EXIT_CODE` and `LOG_EXIT_CODE`.
+- **Compatible with stock macOS Bash 3.2 and Linux**.
 
 ---
 
-## 仓库结构
+## Repository Structure
 
 ```text
 antigravity-codex-collab/
-├── README.md
+├── README.md                        # English documentation (default)
+├── README.zh-CN.md                  # Simplified Chinese documentation
 ├── LICENSE
-├── install.sh                       # 支持远程一行安装 / 本地安装 / 卸载
+├── install.sh                       # Remote one-line / local installer & uninstaller
 ├── bin/
-│   └── codex-run                    # 加固版 Codex CLI 封装脚本
+│   └── codex-run                    # Hardened Codex CLI wrapper script
 ├── skills/
 │   └── codex-collab/
-│       └── SKILL.md                 # Antigravity 按需协作 Skill
+│       └── SKILL.md                 # On-demand flexible Antigravity skill
 └── tests/
-    └── test_codex_run.sh            # 离线回归、SIGTERM 与安装脚本测试
+    └── test_codex_run.sh            # Offline regression, SIGTERM & installer tests
 ```
 
-## 运行离线测试
+## Run Offline Tests
 
 ```bash
 ./tests/test_codex_run.sh
 ```
 
-## 卸载
+## Uninstall
 
-一行命令卸载：
+One-line uninstall:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/xunziqia/antigravity-codex-collab/main/install.sh | bash -s -- --uninstall
 ```
 
-或在本地仓库目录运行 `./install.sh --uninstall`。
+Or run `./install.sh --uninstall` from a local clone.
 
 ## License
 
