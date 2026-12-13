@@ -1,0 +1,588 @@
+#!/bin/bash
+set -uo pipefail
+umask 077
+
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+CODEX_BIN="${CODEX_BIN:-$HOME/.local/bin/codex}"
+
+usage() {
+  cat >&2 <<'USAGE'
+用法:
+  codex-run [选项] [-f <task.md> | "<指令>"]
+  codex-run [选项] <<'CODEX_EOF'
+  <多行指令>
+  CODEX_EOF
+  codex-run --review [--codex-arg --base --codex-arg main]
+
+选项:
+  --read-only, --ro      强制以只读沙箱运行（适用于所有模式；不覆盖默认 last_session_id）
+  --resume               续跑当前项目最近一次成功的可写主线 session（last_session_id）
+  --session, -s <UUID>   指定 session UUID（默认续跑；配合 --fork 则从该 session 分叉；不修改 last_session_id）
+  --fork                 从默认 session（或 --session 指定的 session）分叉新会话（不修改 last_session_id）
+  --review               执行只读代码审查（默认 --uncommitted；不修改 last_session_id）
+  -m, --model <MODEL>    指定本次使用的模型（默认沿用 ~/.codex/config.toml）
+  -e, --effort <LEVEL>   指定思考强度：none|minimal|low|medium|high|xhigh|max（默认沿用 ~/.codex/config.toml）
+  -i, --image <FILE>     附加图片文件（可重复；不适用于 --review；路径不可包含逗号）
+  -f, --file <FILE>      从文件读取指令（与位置参数互斥）
+  -q, --quiet            静默流式日志，仅输出最终回复与 Summary（完整日志仍落盘）
+  --codex-arg <ARG>      透传额外参数给 codex（可重复使用；--read-only 下禁止透传提权/改沙箱参数）
+  -h, --help             显示帮助信息
+USAGE
+}
+
+is_uuid() {
+  local val="$1"
+  [[ "$val" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
+if [[ ! -x "$CODEX_BIN" ]]; then
+  CODEX_BIN="$(command -v codex 2>/dev/null || true)"
+fi
+if [[ -z "$CODEX_BIN" || ! -x "$CODEX_BIN" ]]; then
+  echo "ERROR: 未找到可执行的 codex 二进制文件" >&2
+  exit 127
+fi
+
+EXPLICIT_RESUME=0
+EXPLICIT_FORK=0
+EXPLICIT_REVIEW=0
+READ_ONLY=0
+MODEL=""
+EFFORT=""
+TARGET_SID=""
+QUIET=0
+PROMPT=""
+PROMPT_SET=0
+PROMPT_SOURCE=""
+IMAGE_ARGS=()
+USER_CODEX_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --read-only|--ro)
+      READ_ONLY=1
+      shift
+      ;;
+    --resume)
+      EXPLICIT_RESUME=1
+      shift
+      ;;
+    --fork)
+      EXPLICIT_FORK=1
+      shift
+      ;;
+    --review)
+      EXPLICIT_REVIEW=1
+      READ_ONLY=1
+      shift
+      ;;
+    --session|-s)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "ERROR: $1 需要提供 session UUID" >&2
+        exit 1
+      fi
+      if ! is_uuid "$2"; then
+        echo "ERROR: 无效的 session ID（必须为标准 UUID，避免静默退化为新会话）: $2" >&2
+        exit 1
+      fi
+      TARGET_SID="$2"
+      shift 2
+      ;;
+    -m|--model)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "ERROR: $1 需要提供模型名称" >&2
+        exit 1
+      fi
+      MODEL="$2"
+      shift 2
+      ;;
+    -e|--effort)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "ERROR: $1 需要提供思考强度 (none|minimal|low|medium|high|xhigh|max)" >&2
+        exit 1
+      fi
+      case "$2" in
+        none|minimal|low|medium|high|xhigh|max)
+          EFFORT="$2"
+          ;;
+        *)
+          echo "ERROR: 无效的思考强度: $2（支持: none|minimal|low|medium|high|xhigh|max）" >&2
+          exit 1
+          ;;
+      esac
+      shift 2
+      ;;
+    -i|--image)
+      if [[ $# -lt 2 || -z "$2" || ! -f "$2" ]]; then
+        echo "ERROR: 图片文件不存在: ${2:-}" >&2
+        exit 1
+      fi
+      if [[ "$2" == *,* ]]; then
+        echo "ERROR: 图片路径包含逗号（Codex CLI 会按逗号拆分 -i 参数）: $2" >&2
+        exit 1
+      fi
+      IMAGE_ARGS+=("-i" "$2")
+      shift 2
+      ;;
+    -f|--file)
+      if [[ $# -lt 2 || -z "$2" || ! -f "$2" ]]; then
+        echo "ERROR: 任务文件不存在: ${2:-}" >&2
+        exit 1
+      fi
+      if [[ "$PROMPT_SET" -eq 1 ]]; then
+        echo "ERROR: -f/--file 不能与位置参数或重复的 -f 同时使用" >&2
+        exit 1
+      fi
+      if ! PROMPT="$(cat "$2")"; then
+        echo "ERROR: 读取任务文件失败: $2" >&2
+        exit 1
+      fi
+      PROMPT_SET=1
+      PROMPT_SOURCE="file"
+      shift 2
+      ;;
+    -q|--quiet)
+      QUIET=1
+      shift
+      ;;
+    --codex-arg)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --codex-arg 需要提供一个参数值" >&2
+        exit 1
+      fi
+      USER_CODEX_ARGS+=("$2")
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      if [[ $# -gt 0 ]]; then
+        if [[ "$PROMPT_SOURCE" == "file" ]]; then
+          echo "ERROR: -f/--file 不能与位置参数同时使用" >&2
+          exit 1
+        fi
+        if [[ "$PROMPT_SET" -eq 1 ]]; then
+          PROMPT="${PROMPT} $*"
+        else
+          PROMPT="$*"
+          PROMPT_SET=1
+          PROMPT_SOURCE="arg"
+        fi
+      fi
+      break
+      ;;
+    -*)
+      echo "ERROR: 未知选项: $1" >&2
+      usage
+      exit 1
+      ;;
+    *)
+      if [[ "$PROMPT_SOURCE" == "file" ]]; then
+        echo "ERROR: -f/--file 不能与位置参数同时使用" >&2
+        exit 1
+      fi
+      if [[ "$PROMPT_SET" -eq 1 ]]; then
+        PROMPT="${PROMPT} $1"
+      else
+        PROMPT="$1"
+        PROMPT_SET=1
+        PROMPT_SOURCE="arg"
+      fi
+      shift
+      ;;
+  esac
+done
+
+MODE_COUNT=$((EXPLICIT_RESUME + EXPLICIT_FORK + EXPLICIT_REVIEW))
+if [[ "$MODE_COUNT" -gt 1 ]]; then
+  echo "ERROR: --resume、--fork、--review 互斥，不能同时指定" >&2
+  exit 1
+fi
+
+if [[ "$EXPLICIT_REVIEW" -eq 1 && -n "$TARGET_SID" ]]; then
+  echo "ERROR: --review 不能与 --session 同时使用（如需就审查结果追问，请用 --read-only --session <REVIEW_SID>）" >&2
+  exit 1
+fi
+
+if [[ "$EXPLICIT_REVIEW" -eq 1 && "${#IMAGE_ARGS[@]}" -gt 0 ]]; then
+  echo "ERROR: --review 不支持 -i/--image（codex exec review 不接受图片参数；如需带图审查请改用 --read-only）" >&2
+  exit 1
+fi
+
+if [[ "$READ_ONLY" -eq 1 && "${#USER_CODEX_ARGS[@]}" -gt 0 ]]; then
+  idx=0
+  while [[ "$idx" -lt "${#USER_CODEX_ARGS[@]}" ]]; do
+    arg="${USER_CODEX_ARGS[$idx]}"
+    case "$arg" in
+      --yolo|--dangerously-bypass-approvals-and-sandbox|--dangerously-bypass-hook-trust|--approve-for-me|--trust|--worktree)
+        echo "ERROR: --read-only 模式下禁止透传权限/工作树变更参数: $arg" >&2
+        exit 1
+        ;;
+      -s|--sandbox|--sandbox=*|-a|--ask-for-approval|--ask-for-approval=*|--add-dir|--add-dir=*)
+        echo "ERROR: --read-only 模式下禁止透传沙箱/审批/目录写权限参数: $arg" >&2
+        exit 1
+        ;;
+      -c|--config)
+        next_idx=$((idx + 1))
+        next_val=""
+        if [[ "$next_idx" -lt "${#USER_CODEX_ARGS[@]}" ]]; then
+          next_val="$(printf '%s' "${USER_CODEX_ARGS[$next_idx]}" | tr '[:upper:]' '[:lower:]')"
+        fi
+        case "$next_val" in
+          *sandbox*|*approval*)
+            echo "ERROR: --read-only 模式下禁止通过 $arg 修改沙箱或审批配置: ${USER_CODEX_ARGS[$next_idx]}" >&2
+            exit 1
+            ;;
+        esac
+        ;;
+      --config=*)
+        lower_arg="$(printf '%s' "$arg" | tr '[:upper:]' '[:lower:]')"
+        case "$lower_arg" in
+          *sandbox*|*approval*)
+            echo "ERROR: --read-only 模式下禁止通过 --config 修改沙箱或审批配置: $arg" >&2
+            exit 1
+            ;;
+        esac
+        ;;
+    esac
+    idx=$((idx + 1))
+  done
+fi
+
+MODE="exec"
+if [[ "$EXPLICIT_REVIEW" -eq 1 ]]; then
+  MODE="review"
+elif [[ "$EXPLICIT_FORK" -eq 1 ]]; then
+  MODE="fork"
+elif [[ "$EXPLICIT_RESUME" -eq 1 || -n "$TARGET_SID" ]]; then
+  MODE="resume"
+fi
+
+HAS_REVIEW_TARGET=0
+if [[ "$MODE" == "review" ]]; then
+  for arg in ${USER_CODEX_ARGS[@]+"${USER_CODEX_ARGS[@]}"}; do
+    case "$arg" in
+      --uncommitted|--base|--base=*|--commit|--commit=*)
+        HAS_REVIEW_TARGET=1
+        ;;
+    esac
+  done
+  if [[ "$PROMPT_SET" -eq 1 && "$HAS_REVIEW_TARGET" -eq 1 ]]; then
+    echo "ERROR: codex exec review 不能同时使用 --uncommitted/--base/--commit 与自定义提示词；如需带特定侧重点审查变更，请改用 --read-only" >&2
+    exit 1
+  fi
+fi
+
+# 仅当未通过 -f/参数提供指令，且不是已明确指定 --uncommitted/--base/--commit 的 review 时，读取标准输入
+if [[ "$PROMPT_SET" -eq 0 && ! -t 0 && ! ( "$MODE" == "review" && "$HAS_REVIEW_TARGET" -eq 1 ) ]]; then
+  if ! STDIN_DATA="$(cat)"; then
+    echo "ERROR: 读取标准输入失败" >&2
+    exit 1
+  fi
+  if [[ -n "${STDIN_DATA//[[:space:]]/}" ]]; then
+    PROMPT="$STDIN_DATA"
+    PROMPT_SET=1
+    PROMPT_SOURCE="stdin"
+  fi
+fi
+
+if [[ "$MODE" != "review" ]]; then
+  if [[ "$PROMPT_SET" -eq 0 || -z "${PROMPT//[[:space:]]/}" ]]; then
+    echo "ERROR: 未提供任务指令" >&2
+    usage
+    exit 1
+  fi
+fi
+
+hash_string() {
+  if command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 1 | awk '{print substr($1, 1, 12)}'
+  elif command -v sha1sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha1sum | awk '{print substr($1, 1, 12)}'
+  else
+    printf '%s' "$1" | cksum | awk '{print $1}'
+  fi
+}
+
+WORKDIR="$(pwd -P)"
+GIT_TOP="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ -n "$GIT_TOP" ]]; then
+  STATE_KEY_PATH="$(cd "$GIT_TOP" && pwd -P)"
+else
+  STATE_KEY_PATH="$WORKDIR"
+fi
+
+PROJ_KEY="$(hash_string "$STATE_KEY_PATH")"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/codex-run/$PROJ_KEY"
+if ! mkdir -p "$STATE_DIR"; then
+  echo "ERROR: 无法创建状态目录: $STATE_DIR" >&2
+  exit 1
+fi
+chmod 700 "$STATE_DIR" 2>/dev/null || true
+if ! printf '%s\n' "$STATE_KEY_PATH" > "$STATE_DIR/rootdir"; then
+  echo "ERROR: 无法写入状态目录: $STATE_DIR" >&2
+  exit 1
+fi
+
+RUN_TS="$(date +%Y%m%d_%H%M%S)"
+LOG_FILE="$STATE_DIR/codex_${RUN_TS}_$$.log"
+LAST_MSG_FILE="$STATE_DIR/codex_${RUN_TS}_$$.last.md"
+LAST_LOG_LINK="$STATE_DIR/codex_last.log"
+LAST_MSG_LINK="$STATE_DIR/codex_last_message.md"
+SID_FILE="$STATE_DIR/last_session_id"
+
+if ! : > "$LOG_FILE"; then
+  echo "ERROR: 无法创建日志文件: $LOG_FILE" >&2
+  exit 1
+fi
+
+PARENT_ARGS=("--color" "never")
+if [[ "$READ_ONLY" -eq 1 ]]; then
+  PARENT_ARGS+=("-s" "read-only")
+fi
+
+EXTRA_ARGS=()
+if [[ -z "$GIT_TOP" ]]; then
+  EXTRA_ARGS+=("--skip-git-repo-check")
+fi
+
+OVERRIDE_ARGS=()
+if [[ -n "$MODEL" ]]; then
+  OVERRIDE_ARGS+=("-m" "$MODEL")
+fi
+if [[ -n "$EFFORT" ]]; then
+  OVERRIDE_ARGS+=("-c" "model_reasoning_effort=\"$EFFORT\"")
+fi
+
+USE_SID=""
+if [[ "$MODE" == "resume" || "$MODE" == "fork" ]]; then
+  if [[ -n "$TARGET_SID" ]]; then
+    USE_SID="$TARGET_SID"
+  else
+    if [[ ! -f "$SID_FILE" ]]; then
+      echo "ERROR: 未找到当前项目的默认可写主线 session id ($SID_FILE)；如需续聊只读/分叉/审查会话，请显式传 --session <UUID>" >&2
+      exit 1
+    fi
+    USE_SID="$(tr -d '[:space:]' < "$SID_FILE")"
+    if ! is_uuid "$USE_SID"; then
+      echo "ERROR: 历史默认 session id 无效 ($SID_FILE: $USE_SID)" >&2
+      exit 1
+    fi
+  fi
+fi
+
+ESC="$(printf '\033')"
+SESSION_ID=""
+FINALIZED=0
+CHILD_PID=""
+TEE_PID=""
+FIFO_FILE=""
+CODEX_EXIT_CODE=0
+LOG_EXIT_CODE=0
+
+kill_tree() {
+  local sig="$1"
+  local pid="$2"
+  local child=""
+  if command -v pgrep >/dev/null 2>&1; then
+    for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+      kill_tree "$sig" "$child"
+    done
+  fi
+  kill "-$sig" "$pid" 2>/dev/null || true
+}
+
+extract_sid() {
+  if [[ ! -f "$LOG_FILE" ]]; then
+    return 0
+  fi
+  local sid=""
+  sid="$(head -n 200 "$LOG_FILE" 2>/dev/null \
+    | sed -E "s/${ESC}\\[[0-9;?]*[a-zA-Z]//g" \
+    | grep -m1 -i '^[[:space:]]*session id:' \
+    | sed -E 's/^[[:space:]]*[Ss][Ee][Ss][Ss][Ii][Oo][Nn] [Ii][Dd]:[[:space:]]*//' \
+    | tr -d '\r[:space:]' || true)"
+  if [[ -z "$sid" ]]; then
+    sid="$(head -n 200 "$LOG_FILE" 2>/dev/null \
+      | grep -m1 -E '"type"[[:space:]]*:[[:space:]]*"thread\.started".*"thread_id"[[:space:]]*:[[:space:]]*"[^"]+"' \
+      | sed -E 's/.*"thread_id"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' \
+      | tr -d '\r[:space:]' || true)"
+  fi
+  if [[ -z "$sid" ]]; then
+    sid="$(head -n 200 "$LOG_FILE" 2>/dev/null \
+      | grep -m1 -E '"(thread_id|session_id)"[[:space:]]*:[[:space:]]*"[0-9a-fA-F-]{36}"' \
+      | sed -E 's/.*"(thread_id|session_id)"[[:space:]]*:[[:space:]]*"([0-9a-fA-F-]{36})".*/\2/' \
+      | tr -d '\r[:space:]' || true)"
+  fi
+  printf '%s' "$sid"
+}
+
+finalize() {
+  local code="$1"
+  if [[ "$FINALIZED" -eq 1 ]]; then
+    return 0
+  fi
+  FINALIZED=1
+
+  if [[ -n "$FIFO_FILE" ]]; then
+    rm -f "$FIFO_FILE" 2>/dev/null || true
+  fi
+
+  if [[ -f "$LOG_FILE" ]]; then
+    ln -sfn "$LOG_FILE" "$LAST_LOG_LINK" 2>/dev/null || true
+  fi
+  if [[ -f "$LAST_MSG_FILE" ]]; then
+    ln -sfn "$LAST_MSG_FILE" "$LAST_MSG_LINK" 2>/dev/null || true
+  fi
+
+  local sid=""
+  sid="$(extract_sid)"
+
+  # 仅普通可写主线新任务成功完成且提取到有效 UUID 时，原子更新 last_session_id
+  if [[ "$MODE" == "exec" && "$READ_ONLY" -eq 0 && "$CODEX_EXIT_CODE" -eq 0 && -n "$sid" ]] && is_uuid "$sid"; then
+    local tmp_sid="$STATE_DIR/.last_session_id.$$.tmp"
+    if printf '%s\n' "$sid" > "$tmp_sid"; then
+      mv -f "$tmp_sid" "$SID_FILE" 2>/dev/null || rm -f "$tmp_sid"
+    fi
+  fi
+  SESSION_ID="$sid"
+
+  if [[ "$QUIET" -eq 1 ]]; then
+    if [[ -s "$LAST_MSG_FILE" ]]; then
+      cat "$LAST_MSG_FILE"
+      echo ""
+    elif [[ "$code" -ne 0 && -s "$LOG_FILE" ]]; then
+      echo "--- LOG TAIL (last 30 lines) ---"
+      tail -n 30 "$LOG_FILE"
+    fi
+  fi
+
+  echo ""
+  echo "=== CODEX_RUN_SUMMARY ==="
+  echo "MODE: $MODE"
+  if [[ "$READ_ONLY" -eq 1 ]]; then
+    echo "SANDBOX: read-only"
+  fi
+  if [[ -n "$MODEL" ]]; then
+    echo "MODEL: $MODEL"
+  fi
+  if [[ -n "$EFFORT" ]]; then
+    echo "EFFORT: $EFFORT"
+  fi
+  echo "EXIT_CODE: $code"
+  echo "CODEX_EXIT_CODE: $CODEX_EXIT_CODE"
+  if [[ "$LOG_EXIT_CODE" -ne 0 ]]; then
+    echo "LOG_EXIT_CODE: $LOG_EXIT_CODE"
+  fi
+  echo "SESSION_ID: ${SESSION_ID:-unknown}"
+  if [[ "$MODE" == "resume" && -n "$USE_SID" ]]; then
+    echo "REQUESTED_SESSION_ID: $USE_SID"
+    if [[ -n "$SESSION_ID" && "$SESSION_ID" != "$USE_SID" ]]; then
+      echo "WARNING: 实际会话 ID ($SESSION_ID) 与请求的会话 ID ($USE_SID) 不一致"
+    fi
+  elif [[ "$MODE" == "fork" && -n "$USE_SID" ]]; then
+    echo "PARENT_SESSION_ID: $USE_SID"
+  fi
+  echo "WORKDIR: $WORKDIR"
+  echo "LOG_FILE: $LOG_FILE"
+  if [[ -f "$LAST_MSG_FILE" ]]; then
+    echo "LAST_MSG_FILE: $LAST_MSG_FILE"
+  fi
+}
+
+handle_signal() {
+  local sig_code="$1"
+  if [[ -n "$CHILD_PID" ]]; then
+    kill_tree TERM "$CHILD_PID"
+    local tries=0
+    while kill -0 "$CHILD_PID" 2>/dev/null && [[ "$tries" -lt 15 ]]; do
+      sleep 0.1
+      tries=$((tries + 1))
+    done
+    if kill -0 "$CHILD_PID" 2>/dev/null; then
+      kill_tree KILL "$CHILD_PID"
+    fi
+    wait "$CHILD_PID" 2>/dev/null || true
+    CHILD_PID=""
+  fi
+  if [[ -n "$TEE_PID" ]]; then
+    kill -TERM "$TEE_PID" 2>/dev/null || true
+    wait "$TEE_PID" 2>/dev/null || true
+    TEE_PID=""
+  fi
+  CODEX_EXIT_CODE="$sig_code"
+  finalize "$sig_code"
+  exit "$sig_code"
+}
+
+trap 'handle_signal 130' INT
+trap 'handle_signal 143' TERM
+
+case "$MODE" in
+  exec)
+    CMD=("$CODEX_BIN" exec ${PARENT_ARGS[@]+"${PARENT_ARGS[@]}"} -o "$LAST_MSG_FILE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} ${OVERRIDE_ARGS[@]+"${OVERRIDE_ARGS[@]}"} ${IMAGE_ARGS[@]+"${IMAGE_ARGS[@]}"} ${USER_CODEX_ARGS[@]+"${USER_CODEX_ARGS[@]}"} -- -)
+    ;;
+  resume)
+    CMD=("$CODEX_BIN" exec ${PARENT_ARGS[@]+"${PARENT_ARGS[@]}"} resume -o "$LAST_MSG_FILE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} ${OVERRIDE_ARGS[@]+"${OVERRIDE_ARGS[@]}"} ${IMAGE_ARGS[@]+"${IMAGE_ARGS[@]}"} ${USER_CODEX_ARGS[@]+"${USER_CODEX_ARGS[@]}"} -- "$USE_SID" -)
+    ;;
+  fork)
+    CMD=("$CODEX_BIN" exec ${PARENT_ARGS[@]+"${PARENT_ARGS[@]}"} fork -o "$LAST_MSG_FILE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} ${OVERRIDE_ARGS[@]+"${OVERRIDE_ARGS[@]}"} ${IMAGE_ARGS[@]+"${IMAGE_ARGS[@]}"} ${USER_CODEX_ARGS[@]+"${USER_CODEX_ARGS[@]}"} -- "$USE_SID" -)
+    ;;
+  review)
+    REVIEW_TAIL=()
+    if [[ "$PROMPT_SET" -eq 1 ]]; then
+      REVIEW_TAIL=("--" "-")
+    elif [[ "$HAS_REVIEW_TARGET" -eq 0 ]]; then
+      REVIEW_TAIL=("--uncommitted")
+    fi
+    CMD=("$CODEX_BIN" exec ${PARENT_ARGS[@]+"${PARENT_ARGS[@]}"} review -o "$LAST_MSG_FILE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} ${OVERRIDE_ARGS[@]+"${OVERRIDE_ARGS[@]}"} ${USER_CODEX_ARGS[@]+"${USER_CODEX_ARGS[@]}"} ${REVIEW_TAIL[@]+"${REVIEW_TAIL[@]}"})
+    ;;
+esac
+
+if [[ "$QUIET" -eq 1 ]]; then
+  if [[ "$PROMPT_SET" -eq 1 ]]; then
+    "${CMD[@]}" <<< "$PROMPT" >"$LOG_FILE" 2>&1 &
+  else
+    "${CMD[@]}" </dev/null >"$LOG_FILE" 2>&1 &
+  fi
+  CHILD_PID=$!
+  wait "$CHILD_PID"
+  CODEX_EXIT_CODE=$?
+  CHILD_PID=""
+else
+  FIFO_FILE="$STATE_DIR/.fifo_${RUN_TS}_$$"
+  if ! mkfifo "$FIFO_FILE"; then
+    echo "ERROR: 无法创建日志管道: $FIFO_FILE" >&2
+    exit 1
+  fi
+  tee "$LOG_FILE" < "$FIFO_FILE" &
+  TEE_PID=$!
+  if [[ "$PROMPT_SET" -eq 1 ]]; then
+    "${CMD[@]}" <<< "$PROMPT" >"$FIFO_FILE" 2>&1 &
+  else
+    "${CMD[@]}" </dev/null >"$FIFO_FILE" 2>&1 &
+  fi
+  CHILD_PID=$!
+  wait "$CHILD_PID"
+  CODEX_EXIT_CODE=$?
+  CHILD_PID=""
+  wait "$TEE_PID"
+  LOG_EXIT_CODE=$?
+  TEE_PID=""
+  rm -f "$FIFO_FILE" 2>/dev/null || true
+  FIFO_FILE=""
+fi
+
+EXIT_CODE="$CODEX_EXIT_CODE"
+if [[ "$LOG_EXIT_CODE" -ne 0 ]]; then
+  echo "ERROR: 日志写入失败 (tee exit $LOG_EXIT_CODE，Codex exit $CODEX_EXIT_CODE): $LOG_FILE" >&2
+  if [[ "$EXIT_CODE" -eq 0 ]]; then
+    EXIT_CODE="$LOG_EXIT_CODE"
+  fi
+fi
+
+finalize "$EXIT_CODE"
+exit "$EXIT_CODE"
